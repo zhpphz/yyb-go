@@ -2,7 +2,7 @@ name: Mirror GHCR -> Docker Hub (yyb-go)
 
 on:
   schedule:
-    - cron: '0 */6 * * *'
+    - cron: '0 */4 * * *'
   workflow_dispatch:
 
 permissions:
@@ -38,7 +38,6 @@ jobs:
         id: upstream
         run: |
           set -euo pipefail
-          # 取上游 latest 的顶层 digest（多架构时即为 index 的 digest）
           DIGEST="$(docker buildx imagetools inspect "${{ env.SRC }}:latest" --format '{{.Manifest.Digest}}')"
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
           echo "上游 ${{ env.SRC }}:latest digest = $DIGEST"
@@ -47,7 +46,6 @@ jobs:
         id: current
         run: |
           set -euo pipefail
-          # 目标 tag 还不存在时（首次运行）返回 none
           DIGEST="$(docker buildx imagetools inspect "${{ env.DST }}:latest" --format '{{.Manifest.Digest}}' 2>/dev/null || echo none)"
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
           echo "当前 ${{ env.DST }}:latest digest = $DIGEST"
@@ -63,15 +61,33 @@ jobs:
             echo "上游 digest 有变化，开始镜像。"
           fi
 
-      # 只有内容真的变了才推。先推带日期的 tag（方便回滚），最后推 latest。
-      # imagetools create 是 registry 到 registry 的原样复制：保留原始 digest、保留多架构，不落地重打镜像。
-      - name: Push dated tag first (rollback point)
+      # 只有内容真的变了才往下走。先读上游镜像自带的版本号 label（最可靠，不靠猜 tag 名）。
+      - name: Read upstream version
+        id: ver
         if: steps.diff.outputs.changed == 'true'
         run: |
           set -euo pipefail
-          TAG="$(date -u +'%Y%m%d-%H%M')"
-          docker buildx imagetools create --tag "${{ env.DST }}:$TAG" "${{ env.SRC }}:latest"
-          echo "已推送 ${{ env.DST }}:$TAG"
+          docker pull "${{ env.SRC }}:latest" >/dev/null
+          VER="$(docker image inspect "${{ env.SRC }}:latest" \
+                 --format '{{ index .Config.Labels "org.opencontainers.image.version" }}')"
+          VER="${VER#v}"
+          if [ -z "$VER" ] || [ "$VER" = "<no value>" ]; then
+            TAGNAME="$(date -u +'%Y%m%d-%H%M')"
+          else
+            TAGNAME="v$VER"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tagname=$TAGNAME" >> "$GITHUB_OUTPUT"
+          echo "上游版本号 = $VER ，将使用 tag = $TAGNAME"
+
+      - name: Push version tag
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            --tag "${{ env.DST }}:${{ steps.ver.outputs.tagname }}" \
+            "${{ env.SRC }}:latest"
+          echo "已推送 ${{ env.DST }}:${{ steps.ver.outputs.tagname }}"
 
       - name: Push latest LAST (so it is the newest pushed tag)
         if: steps.diff.outputs.changed == 'true'
@@ -91,4 +107,5 @@ jobs:
             echo "| upstream digest | \`${{ steps.upstream.outputs.digest }}\` |"
             echo "| dockerhub before | \`${{ steps.current.outputs.digest }}\` |"
             echo "| changed | ${{ steps.diff.outputs.changed }} |"
+            echo "| version | \`${{ steps.ver.outputs.version }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
